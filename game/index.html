@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TIDEBOUND — Duel of the Sunken Court</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ccircle cx='50' cy='50' r='44' fill='%2307303f'/%3E%3Cpath d='M14 58 Q32 40 50 58 T86 58' fill='none' stroke='%232fd4e8' stroke-width='9' stroke-linecap='round'/%3E%3Cpath d='M50 14 L62 38 L38 38 Z' fill='%23f2c14e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="stage-wrap">
+  <div id="stage">
+    <canvas id="abyss" width="1280" height="720"></canvas>
+    <div id="vignette"></div>
+
+    <!-- top ribbon: run progress, score, tools -->
+    <header id="ribbon" class="hidden">
+      <div id="run-nodes" aria-label="Run progress"></div>
+      <div id="ribbon-title">TIDEBOUND</div>
+      <div id="ribbon-right">
+        <span id="score-chip" title="Score">★ 0</span>
+        <span id="gold-chip" title="Pearls">● 0</span>
+        <button id="btn-help" class="tool-btn" title="How to play (H)">?</button>
+        <button id="btn-mute" class="tool-btn" title="Sound on/off (M)">♪</button>
+        <button id="btn-pause" class="tool-btn" title="Pause (Esc)">❚❚</button>
+      </div>
+    </header>
+
+    <!-- battle scene -->
+    <main id="battle" class="hidden">
+      <section id="enemy-zone">
+        <div id="enemy-portrait"></div>
+        <div id="enemy-plate">
+          <div id="enemy-name">Champion</div>
+          <div id="enemy-title">of the Sunken Court</div>
+          <div class="hp-track enemy-hp"><div id="enemy-hp-fill"></div><span id="enemy-hp-text">40 / 40</span></div>
+          <div id="enemy-chips" class="chip-row"></div>
+        </div>
+        <div id="intent-bubble" title="What the champion will do next">
+          <div id="intent-icon">⚔</div>
+          <div id="intent-text">Attacks for 8</div>
+        </div>
+      </section>
+
+      <aside id="tide-dial" title="The tide turns every round">
+        <div id="tide-ring">
+          <div id="tide-needle"></div>
+          <div id="tide-core">≋</div>
+        </div>
+        <div id="tide-label">FLOW</div>
+        <div id="tide-effect">Tide cards +2</div>
+        <div id="tide-next">next: EBB</div>
+      </aside>
+
+      <section id="hero-zone">
+        <div id="hero-portrait"></div>
+        <div id="hero-plate">
+          <div id="hero-name">You — the Lantern Diver</div>
+          <div class="hp-track hero-hp"><div id="hero-hp-fill"></div><span id="hero-hp-text">60 / 60</span></div>
+          <div id="hero-chips" class="chip-row"></div>
+        </div>
+        <div id="energy-orbs" title="Energy"></div>
+      </section>
+
+      <div id="battle-log" aria-live="polite"></div>
+      <div id="turn-banner" class="hidden">YOUR TURN</div>
+      <div id="floaters"></div>
+      <div id="burst-layer"></div>
+
+      <section id="table-edge">
+        <div id="pile-draw" class="pile" title="Draw pile">
+          <div class="pile-card back-art"></div>
+          <span id="draw-count">12</span>
+          <label>DECK</label>
+        </div>
+        <div id="hand" role="listbox" aria-label="Your hand"></div>
+        <div id="pile-discard" class="pile" title="Discard pile">
+          <div class="pile-card discard-art"></div>
+          <span id="discard-count">0</span>
+          <label>DISCARD</label>
+        </div>
+        <button id="btn-end-turn">END TURN<span>Space</span></button>
+      </section>
+      <div id="hand-hint">Click a card — or press 1–8 — to play it. Match a suit twice for <b>Resonance</b>.</div>
+    </main>
+
+    <!-- title screen -->
+    <section id="title-screen" class="screen">
+      <div id="title-art"></div>
+      <div id="title-block">
+        <div id="title-eyebrow">A CARD DUEL BENEATH THE WAVES</div>
+        <h1 id="game-title">TIDEBOUND</h1>
+        <div id="title-sub">Duel of the Sunken Court</div>
+        <p id="title-blurb">Five champions guard the drowned throne. Ride the turning tide —
+          <span class="suit-tide">Tide</span> surges on the Flow, <span class="suit-ember">Ember</span> bites on the Ebb —
+          read every intent, and build a deck worthy of the deep.</p>
+        <div id="title-buttons">
+          <button id="btn-new-run" class="big-btn primary">⚔&nbsp; Begin the Descent</button>
+          <button id="btn-continue" class="big-btn hidden">↻&nbsp; Continue Run</button>
+          <button id="btn-how" class="big-btn">? &nbsp;How to Play</button>
+        </div>
+        <div id="title-meta">
+          <span id="best-score">Best score ★ 0</span>
+          <span class="dot-sep">·</span>
+          <span>Keyboard + mouse</span>
+          <span class="dot-sep">·</span>
+          <span>Sound ♪ M</span>
+        </div>
+      </div>
+      <div id="title-cards"></div>
+    </section>
+
+    <!-- reward screen -->
+    <section id="reward-screen" class="screen hidden">
+      <div class="panel-head">
+        <div class="panel-eyebrow" id="reward-eyebrow">CHAMPION FELLED</div>
+        <h2 id="reward-title">Claim a card from the wreck</h2>
+        <p id="reward-sub">One card joins your deck for the battles ahead. Choose wisely — the court is watching.</p>
+      </div>
+      <div id="reward-cards"></div>
+      <div id="reward-foot">
+        <span id="reward-heal"></span>
+        <button id="btn-skip-reward" class="big-btn small">Skip — take 15 pearls instead</button>
+      </div>
+    </section>
+
+    <!-- end screens -->
+    <section id="end-screen" class="screen hidden">
+      <div id="end-art"></div>
+      <div class="panel-head">
+        <div class="panel-eyebrow" id="end-eyebrow">THE COURT FALLS SILENT</div>
+        <h2 id="end-title">Victory</h2>
+        <p id="end-sub"></p>
+      </div>
+      <div id="end-stats"></div>
+      <div id="end-buttons">
+        <button id="btn-again" class="big-btn primary">⚔&nbsp; Dive Again</button>
+        <button id="btn-to-title" class="big-btn">Title Screen</button>
+      </div>
+    </section>
+
+    <!-- overlays -->
+    <div id="overlay" class="hidden">
+      <div id="overlay-card">
+        <h2 id="overlay-title">How to Play</h2>
+        <div id="overlay-body"></div>
+        <button id="btn-overlay-close" class="big-btn primary small">Close</button>
+      </div>
+    </div>
+    <div id="toast" class="hidden"></div>
+  </div>
+</div>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
