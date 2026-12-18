@@ -1,342 +1,549 @@
-// TIDEBOUND — Duel of the Sunken Court. Game controller: screens, input,
-// animation sequencing for card plays and enemy turns, run progression.
+// EMBERWING entry point: game flow, input (mouse + full keyboard),
+// animation playback of engine events, the dragon's stepped turn,
+// persistence, and deterministic shot scenes for screenshots.
 
-import { cardById, SUITS } from './cards.js';
-import {
-  newRun, startBattle, playCard, endTurn, rewardChoices, battleRewards,
-  saveRun, loadRun, clearSavedRun, bestScore, recordBest, CHAMPIONS,
-} from './engine.js';
-import {
-  $, show, hide, showOnlyScreen, renderBattle, renderTitle, renderReward,
-  renderEnd, renderRunNodes, floater, burst, banner, toast, shakePortrait,
-  startAbyss, HELP_HTML, PAUSE_HTML,
-} from './render.js';
-import { sfx, setMuted, muted, startPad } from './audio.js';
+import { CARDS, SUITS, OPPONENTS } from './cards.js';
+import { createRun, createDuel, playCard, attackWith, canPlay, beginEnemyTurn,
+         beginPlayerTurn, nextEnemyAction, applyEnemyAction, computeIntent,
+         rewardChoices, suggestMove, makeRng } from './engine.js';
+import { drawGame, handCardRect, boardCardRect, W, H } from './render.js';
+import { initAudio, setMuted, isMuted, sfx } from './audio.js';
 
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-let run = null;
-let screen = 'title';
-let selected = -1;
-let busy = false;
-let overlayMode = null;
-let pendingRewards = null;
-let pendingChoices = [];
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(location.search);
+const shotMode = params.get('shot');
+const shotSeed = Number(params.get('seed') || 7);
 
-function fitStage() {
-  const scale = Math.min(window.innerWidth / 1280, window.innerHeight / 720);
-  $('stage').style.transform = `scale(${scale})`;
+const ui = {
+  screen: 'title', overlay: null, time: 0, hits: [], hover: null,
+  run: createRun(shotSeed), duel: null, rewardChoices: [],
+  selectedCreature: -1, targeting: false, busy: false,
+  hint: null, hintText: null, hintUntil: 0,
+  banner: null, floaters: [], particles: [], flashCard: null, flight: null,
+  dragonHurtUntil: 0, knightHurtUntil: 0, dragonLunge: 0, knightLunge: 0,
+  vignette: 0, shakeUntil: 0, muted: false,
+  best: Number(localStorage.getItem('emberwing-best') || 0),
+  ladderWins: Number(localStorage.getItem('emberwing-wins') || 0),
+  hasContinue: !!localStorage.getItem('emberwing-continue'),
+};
+
+let enemyTimer = null;
+let endTimer = null;
+let flightAnim = null;
+
+function saveContinue() {
+  try {
+    localStorage.setItem('emberwing-continue', JSON.stringify(ui.run));
+    ui.hasContinue = true;
+  } catch { /* storage unavailable: play on without it */ }
 }
-window.addEventListener('resize', fitStage);
-
-function showcase() {
-  return ['abyssal-maw', 'comet-fall', 'kraken-grasp'].map(cardById);
+function clearContinue() {
+  try { localStorage.removeItem('emberwing-continue'); } catch { /* ignore */ }
+  ui.hasContinue = false;
 }
-function goTitle() {
-  screen = 'title';
-  showOnlyScreen('title-screen');
-  renderTitle(bestScore(), !!loadRun(), showcase());
-}
-function beginRun(fresh) {
-  run = fresh || newRun();
-  screen = 'battle';
-  showOnlyScreen('battle');
-  startBattle(run);
-  saveRun(run);
-  renderBattle(run, selected);
-  banner(`BATTLE ${run.battleIndex + 1}`);
-  toast(`${CHAMPIONS[run.battleIndex].name} — ${CHAMPIONS[run.battleIndex].title}`);
-  sfx.tideTurn(run.battle.tide === 'flow');
+function recordBest() {
+  if (ui.run.score > ui.best) {
+    ui.best = ui.run.score;
+    try { localStorage.setItem('emberwing-best', String(ui.best)); } catch { /* ignore */ }
+  }
 }
 
-async function animateEvents(events, cardSuit) {
+function banner(text, { color = '#ffe3a1', fill = 'rgba(56,20,10,0.9)', duration = 1500, y = 318 } = {}) {
+  ui.banner = { text, color, fill, duration, y, until: ui.time + duration };
+}
+
+function floater(text, x, y, color, size = 32) {
+  ui.floaters.push({ text, x, y, color, size, life: 1, vy: -0.055 });
+}
+
+function burst(x, y, color, count = 22, speed = 0.24) {
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const vel = (0.35 + Math.random() * 0.85) * speed;
+    ui.particles.push({
+      x, y, vx: Math.cos(ang) * vel, vy: Math.sin(ang) * vel - 0.06,
+      r: 2 + Math.random() * 3.6, color, life: 0.65 + Math.random() * 0.5,
+    });
+  }
+}
+
+const ENEMY_POS = { x: 950, y: 205 };
+const PLAYER_POS = { x: 128, y: 520 };
+
+function creaturePos(who, index) {
+  const count = (who === 'enemy' ? ui.duel.enemy : ui.duel.player).board.length;
+  const rect = boardCardRect(who, index, Math.max(1, count));
+  return { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
+}
+
+// Turn engine events into sound, damage numbers, particles and banners.
+function drainEvents() {
+  if (!ui.duel) return;
+  const events = ui.duel.events.splice(0);
   for (const ev of events) {
-    if (ev.kind === 'enemy-damage') {
-      shakePortrait('enemy-portrait', 'hurt', 420);
-      floater(640 + (Math.random() * 90 - 45), 210, ev.amount > 0 ? `-${ev.amount}` : 'BLOCKED',
-        ev.amount >= 14 ? 'big' : 'dmg');
-      burst(640, 220, SUITS[cardSuit || 'tide'].hue, ev.amount >= 14 ? 26 : 15);
-      sfx.hit(ev.amount >= 14);
-      renderBattle(run, selected);
-      await wait(340);
-    } else if (ev.kind === 'hero-damage') {
-      shakePortrait('hero-portrait', 'hurt', 420);
-      floater(150, 420, ev.amount > 0 ? `-${ev.amount}` : 'BLOCKED', 'hurt');
-      burst(150, 440, '#ff5d5d', ev.heavy ? 24 : 13);
-      sfx.hurt();
-      renderBattle(run, selected);
-      await wait(360);
-    } else if (ev.kind === 'burn-tick') {
-      floater(640, 180, `🔥 -${ev.amount}`, 'dmg');
-      burst(640, 200, '#ff7a3c', 14);
-      sfx.hit(false);
-      renderBattle(run, selected);
-      await wait(380);
-    } else if (ev.kind === 'hero-block') {
-      floater(150, 400, `🛡 +${ev.amount}`, 'good');
-      sfx.block();
-    } else if (ev.kind === 'enemy-block') {
-      floater(640, 250, `🛡 +${ev.amount}`, 'info');
-      sfx.block();
-    } else if (ev.kind === 'heal') {
-      floater(150, 390, `✚ +${ev.amount}`, 'good');
-      burst(150, 430, '#8dff9a', 12);
+    if (ev.type === 'damage') {
+      const pos = ev.who === 'enemy' ? ENEMY_POS : PLAYER_POS;
+      const label = ev.blocked >= ev.amount ? `🛡 blocked` : `-${ev.amount}`;
+      floater(label, pos.x + (Math.random() * 50 - 25), pos.y - 40, ev.who === 'enemy' ? '#ffd166' : '#ff8a7a', ev.amount >= 9 ? 42 : 32);
+      burst(pos.x, pos.y, ev.who === 'enemy' ? '#ffb35c' : '#ff8a7a', ev.amount >= 9 ? 34 : 20);
+      if (ev.who === 'enemy') ui.dragonHurtUntil = ui.time + 420;
+      else { ui.knightHurtUntil = ui.time + 420; ui.vignette = Math.min(0.55, ui.vignette + ev.amount * 0.035); }
+      if (ev.amount >= 9) ui.shakeUntil = ui.time + 260;
+      sfx.strike(ev.amount >= 9);
+    } else if (ev.type === 'heal') {
+      const pos = ev.who === 'enemy' ? ENEMY_POS : PLAYER_POS;
+      floater(`+${ev.amount} ♥`, pos.x, pos.y - 46, '#7ed491', 30);
+      burst(pos.x, pos.y, '#7ed491', 16, 0.16);
       sfx.heal();
-    } else if (ev.kind === 'enemy-heal') {
-      floater(640, 240, `✚ +${ev.amount}`, 'good');
-      sfx.heal();
-    } else if (ev.kind === 'status') {
-      floater(640, 300, ev.text, 'info');
-      await wait(200);
-    } else if (ev.kind === 'resonance') {
-      floater(640, 430, `♪ RESONANCE — draw ${ev.drawn}`, 'good');
-      burst(640, 470, SUITS[ev.suit].hue, 20);
+    } else if (ev.type === 'shield') {
+      const pos = ev.who === 'enemy' ? ENEMY_POS : PLAYER_POS;
+      floater(`🛡 +${ev.amount}`, pos.x, pos.y - 46, '#9fd0ff', 28);
+      sfx.shield();
+    } else if (ev.type === 'resonance') {
+      const suit = SUITS[ev.suit];
+      banner(`${suit.name.toUpperCase()} RESONANCE!`, { color: suit.glow, fill: 'rgba(24,12,48,0.92)', duration: 1350 });
+      burst(640, 318, suit.color, 36, 0.3);
       sfx.resonance();
-      await wait(300);
-    } else if (ev.kind === 'draw') {
+    } else if (ev.type === 'burnTick' || ev.type === 'burnApplied') {
+      const pos = ev.who === 'enemy' ? ENEMY_POS : PLAYER_POS;
+      floater(`🔥 Burn ${ev.amount}`, pos.x, pos.y - 84, '#ff9d5c', 26);
+      sfx.burn();
+    } else if (ev.type === 'weakApplied') {
+      const pos = ev.who === 'enemy' ? ENEMY_POS : PLAYER_POS;
+      floater('◐ Weak!', pos.x, pos.y - 84, '#cdb2ff', 26);
+    } else if (ev.type === 'summon') {
+      sfx.summon();
+      const side = ev.who === 'enemy' ? ui.duel.enemy : ui.duel.player;
+      const pos = creaturePos(ev.who, Math.max(0, side.board.length - 1));
+      burst(pos.x, pos.y, SUITS[CARDS[ev.cardId].suit].color, 24, 0.2);
+    } else if (ev.type === 'creatureDamage') {
+      const pos = creaturePos(ev.who, ev.index);
+      floater(`-${ev.amount}`, pos.x, pos.y - 30, '#ffd166', 28);
+      burst(pos.x, pos.y, '#ffb35c', 14, 0.18);
+      sfx.creatureHit();
+    } else if (ev.type === 'creatureDeath') {
+      floater('💨 falls!', ev.who === 'enemy' ? 470 : 640, ev.who === 'enemy' ? 250 : 384, '#fdf3da', 24);
+    } else if (ev.type === 'attack') {
+      if (ev.who === 'enemy') ui.dragonLunge = -34;
+      else ui.knightLunge = -18;
+      setTimeout(() => { ui.dragonLunge = 0; ui.knightLunge = 0; }, 240);
+    } else if (ev.type === 'draw' && ev.who === 'player') {
       sfx.draw();
-    } else if (ev.kind === 'enemy-move') {
-      shakePortrait('enemy-portrait', 'attacking', 580);
-      sfx.enemyMove();
-      await wait(430);
-    } else if (ev.kind === 'tide-turn') {
-      banner(ev.tide === 'flow' ? '≋ FLOW' : '▲ EBB');
-      sfx.tideTurn(ev.tide === 'flow');
-      renderBattle(run, selected);
-      await wait(520);
+    } else if (ev.type === 'ember') {
+      floater(`+${ev.amount} Ember`, 128, 600, '#ffc46b', 24);
+    } else if (ev.type === 'buff') {
+      floater(`+${ev.amount} Attack!`, 640, 384, '#a8fff2', 26);
     }
   }
-  renderBattle(run, selected);
 }
 
-async function tryPlay(index) {
-  if (busy || screen !== 'battle' || !run || run.battle.over) return;
-  const cardId = run.battle.hand[index];
-  if (!cardId) return;
-  const card = cardById(cardId);
-  if (card.cost > run.battle.energy) {
-    toast(`Not enough Energy — ${card.name} costs ${card.cost} ◆`);
+function startRun(continueRun = null) {
+  ui.run = continueRun || createRun((Math.random() * 1e9) >>> 0);
+  ui.overlay = null;
+  startDuel();
+}
+
+function startDuel() {
+  const seed = (ui.run.seed + ui.run.duelIndex * 7919) >>> 0;
+  ui.duel = createDuel(ui.run, seed);
+  ui.screen = 'duel';
+  ui.selectedCreature = -1;
+  ui.targeting = false;
+  ui.busy = false;
+  ui.hint = null;
+  ui.hintText = null;
+  saveContinue();
+  const foe = ui.duel.foe;
+  banner(ui.run.duelIndex === 4 ? 'FINAL DUEL — VORATH!' : foe.title.split('·')[1]?.trim() || foe.name,
+    { duration: 1600, y: 300 });
+  sfx.roar();
+}
+
+function finishDuelIfOver() {
+  if (!ui.duel || !ui.duel.over || endTimer) return;
+  ui.busy = true;
+  const won = ui.duel.phase === 'won';
+  if (won) {
+    banner('DUEL WON!', { color: '#ffe3a1', duration: 1700 });
+    burst(950, 220, '#ffd166', 70, 0.42);
+    sfx.victory();
+  } else {
+    banner('YOU FALL…', { color: '#ff9d8a', fill: 'rgba(40,8,16,0.92)', duration: 1700 });
+    sfx.defeat();
+  }
+  endTimer = setTimeout(() => {
+    endTimer = null;
+    ui.busy = false;
+    recordBest();
+    if (!won) {
+      clearContinue();
+      ui.screen = 'defeat';
+      return;
+    }
+    if (ui.run.duelIndex >= OPPONENTS.length - 1) {
+      ui.ladderWins += 1;
+      try { localStorage.setItem('emberwing-wins', String(ui.ladderWins)); } catch { /* ignore */ }
+      clearContinue();
+      ui.screen = 'victory';
+      for (let i = 0; i < 5; i++) burst(240 + i * 200, 180, ['#ffd166', '#ff8a5c', '#a8fff2', '#b78cff', '#7ed491'][i], 34, 0.34);
+      return;
+    }
+    ui.run.playerHp = Math.min(ui.run.maxHp, ui.duel.player.hp + 10);
+    ui.run.duelIndex += 1;
+    ui.rewardChoices = rewardChoices(ui.run, makeRng((ui.run.seed + ui.run.duelIndex * 104729) >>> 0));
+    ui.screen = 'reward';
+    saveContinue();
+    sfx.reward();
+  }, 1750);
+}
+
+function playHandCard(index) {
+  const duel = ui.duel;
+  if (!duel || ui.busy || duel.phase !== 'player' || duel.over) return;
+  if (!canPlay(duel, 'player', index)) {
     sfx.denied();
+    const def = CARDS[duel.player.hand[index]];
+    ui.hintText = def && def.kind === 'creature' && duel.player.board.length >= 3
+      ? 'Your board is full (3 creatures).' : 'Not enough Ember for that card.';
+    ui.hintUntil = ui.time + 2600;
     return;
   }
-  busy = true;
-  const el = document.querySelector(`#hand .card[data-index="${index}"]`);
-  if (el) el.classList.add('playing');
-  sfx.playCard(card.suit);
-  await wait(300);
-  const events = playCard(run, index);
-  selected = -1;
-  renderBattle(run, selected);
-  if (events) await animateEvents(events, card.suit);
-  busy = false;
-  if (run.battle.over) await finishBattle();
+  const cardId = duel.player.hand[index];
+  const rect = handCardRect(index, duel.player.hand.length);
+  flightAnim = { cardId, x0: rect.x + rect.w / 2, y0: rect.y + rect.h / 2, start: ui.time, dur: 420 };
+  ui.hint = null;
+  ui.hintText = null;
+  sfx.playCard();
+  playCard(duel, 'player', index);
+  drainEvents();
+  finishDuelIfOver();
 }
 
-async function tryEndTurn() {
-  if (busy || screen !== 'battle' || !run || run.battle.over) return;
-  busy = true;
-  selected = -1;
+function chooseCreature(index) {
+  const duel = ui.duel;
+  if (!duel || ui.busy || duel.phase !== 'player' || duel.over) return;
+  const creature = duel.player.board[index];
+  if (!creature) return;
+  if (!creature.ready) {
+    sfx.denied();
+    ui.hintText = `${CARDS[creature.id].name} is resting — it can attack next turn.`;
+    ui.hintUntil = ui.time + 2600;
+    return;
+  }
+  ui.selectedCreature = index;
+  ui.targeting = true;
   sfx.click();
-  const events = endTurn(run);
-  renderBattle(run, selected);
-  await animateEvents(events, null);
-  busy = false;
-  if (run.battle.over) await finishBattle();
 }
 
-async function finishBattle() {
-  const b = run.battle;
-  if (b.won) {
-    run.battlesWon++;
-    pendingRewards = battleRewards(run);
-    run.pearls += pendingRewards.pearls;
-    run.score += pendingRewards.score;
-    shakePortrait('enemy-portrait', 'dying', 1150);
-    burst(640, 230, '#f2c14e', 42);
-    floater(640, 190, 'CHAMPION FELLED!', 'big');
-    sfx.victory();
-    await wait(1250);
-    if (run.battleIndex >= CHAMPIONS.length - 1) {
-      run.score += run.heroHp * 12 + run.pearls * 2;
-      endRun(true);
+function attackTarget(target) {
+  const duel = ui.duel;
+  if (!duel || ui.selectedCreature < 0) return;
+  const ok = attackWith(duel, 'player', ui.selectedCreature, target);
+  if (!ok) {
+    sfx.denied();
+    ui.hintText = 'A Taunt creature blocks you — attack it first.';
+    ui.hintUntil = ui.time + 2800;
+    return;
+  }
+  ui.selectedCreature = -1;
+  ui.targeting = false;
+  drainEvents();
+  finishDuelIfOver();
+}
+
+function endTurn() {
+  const duel = ui.duel;
+  if (!duel || ui.busy || duel.phase !== 'player' || duel.over) return;
+  ui.selectedCreature = -1;
+  ui.targeting = false;
+  ui.hint = null;
+  ui.hintText = null;
+  ui.busy = true;
+  sfx.endTurn();
+  beginEnemyTurn(duel);
+  drainEvents();
+  if (duel.over) { finishDuelIfOver(); return; }
+  const step = () => {
+    enemyTimer = null;
+    if (!ui.duel || ui.screen !== 'duel') { ui.busy = false; return; }
+    const action = nextEnemyAction(duel);
+    if (!action || duel.over) {
+      beginPlayerTurn(duel);
+      drainEvents();
+      ui.busy = false;
+      finishDuelIfOver();
       return;
     }
-    run.heroHp = Math.min(run.heroMaxHp, run.heroHp + pendingRewards.heal);
-    pendingChoices = rewardChoices(run);
-    screen = 'reward';
-    showOnlyScreen('reward-screen');
-    renderReward(run, pendingChoices, pendingRewards);
-    sfx.reward();
-  } else {
-    shakePortrait('hero-portrait', 'hurt', 900);
-    floater(640, 320, 'THE LANTERN GOES DARK…', 'hurt');
-    sfx.defeat();
-    await wait(1300);
-    endRun(false);
-  }
-}
-
-function endRun(won) {
-  screen = 'end';
-  const best = recordBest(run.score);
-  clearSavedRun();
-  showOnlyScreen('end-screen');
-  renderEnd(run, won, best);
-  if (won) burst(640, 300, '#f2c14e', 50);
-}
-
-function claimReward(index) {
-  if (screen !== 'reward') return;
-  if (index >= 0 && pendingChoices[index]) {
-    const card = cardById(pendingChoices[index]);
-    run.deck.push(card.id);
-    toast(`${card.name} joins your deck (${run.deck.length} cards)`);
-  } else {
-    run.pearls += 15;
-    toast('+15 pearls');
-  }
-  sfx.reward();
-  run.battleIndex++;
-  saveRun(run);
-  screen = 'battle';
-  showOnlyScreen('battle');
-  startBattle(run);
-  renderBattle(run, selected);
-  banner(run.battle.champ.boss ? '♛ FINAL DUEL' : `BATTLE ${run.battleIndex + 1}`);
-  setTimeout(() => toast(`${CHAMPIONS[run.battleIndex].name} — ${CHAMPIONS[run.battleIndex].title}`), 650);
-}
-
-function openOverlay(mode) {
-  overlayMode = mode;
-  $('overlay-title').textContent = mode === 'help' ? 'How to Play' : 'Paused';
-  $('overlay-body').innerHTML = mode === 'help' ? HELP_HTML : PAUSE_HTML;
-  show('overlay');
-  const quit = $('btn-quit-title');
-  if (quit) quit.addEventListener('click', () => { closeOverlay(); goTitle(); });
-}
-function closeOverlay() { overlayMode = null; hide('overlay'); }
-
-function toggleMute() {
-  const now = setMuted(!muted);
-  $('btn-mute').classList.toggle('off', now);
-  toast(now ? 'Sound off' : 'Sound on ♪');
-}
-
-// ---------- deterministic screenshot staging (?shot=cover|title|reward|victory) ----------
-function stageShot(kind) {
-  if (kind === 'title') { goTitle(); return; }
-  run = newRun(20261218);
-  if (kind === 'cover') {
-    run.battleIndex = 2; run.heroHp = 47; run.score = 1240; run.pearls = 63;
-    run.deck = [...run.deck, 'magma-surge', 'riptide', 'coral-bulwark', 'constellation'];
-    screen = 'battle';
-    showOnlyScreen('battle');
-    startBattle(run);
-    const b = run.battle;
-    b.turn = 3; b.tide = 'ebb'; b.enemyHp = 52; b.enemyBurn = 3; b.enemyChill = 1;
-    b.heroBlock = 8; b.heroStrength = 1; b.energy = 3; b.moveIndex = 3;
-    b.hand = ['magma-surge', 'ember-jab', 'shell-guard', 'thorn-volley', 'comet-fall', 'lantern-glow'];
-    b.discard = ['tide-lash', 'star-spark', 'kelp-wrap'];
-    b.log = ['Old Man Reef guards (+13 Block).', 'Burn sears Old Man Reef for 3.',
-      'The tide EBBS — Ember cards +2.', 'Resonance! ember echoes — draw 1.'];
-    b.resonanceDone = true;
-    renderBattle(run, 3);
-    const stageHit = () => {
-      for (const [x, y, text, cls] of [[606, 182, '-15', 'big'], [718, 246, '🔥 Burn 3', 'info']]) {
-        const el = document.createElement('div');
-        el.className = `floater ${cls}`;
-        el.textContent = text;
-        el.style.left = `${x}px`;
-        el.style.top = `${y}px`;
-        el.style.animation = 'none';
-        el.style.opacity = '1';
-        document.getElementById('floaters').appendChild(el);
-      }
-      burst(640, 216, '#ff7a3c', 20);
-    };
-    stageHit();
-    setInterval(() => burst(640, 216, '#ff7a3c', 14), 900);
-  } else if (kind === 'reward') {
-    run.battleIndex = 1; run.heroHp = 44; run.score = 980; run.pearls = 81;
-    pendingRewards = { pearls: 27, heal: 8, score: 520 };
-    pendingChoices = ['abyssal-maw', 'constellation', 'thorn-queen'];
-    screen = 'reward';
-    showOnlyScreen('reward-screen');
-    renderReward(run, pendingChoices, pendingRewards);
-  } else if (kind === 'victory') {
-    run.battleIndex = 4; run.heroHp = 31; run.score = 3840; run.pearls = 142;
-    run.battlesWon = 5; run.biggestHit = 28; run.cardsPlayed = 47;
-    screen = 'end';
-    showOnlyScreen('end-screen');
-    renderEnd(run, true, Math.max(bestScore(), run.score));
-  } else if (kind === 'defeat') {
-    run.battleIndex = 3; run.score = 1610; run.battlesWon = 3; run.biggestHit = 19;
-    screen = 'end';
-    showOnlyScreen('end-screen');
-    renderEnd(run, false, bestScore());
-  }
-}
-
-// ---------- wiring ----------
-function init() {
-  fitStage();
-  startAbyss($('abyss'));
-  const params = new URLSearchParams(location.search);
-  const shot = params.get('shot');
-  if (shot) stageShot(shot); else goTitle();
-
-  document.addEventListener('pointerdown', () => { sfx.unlock(); startPad(); }, { once: true });
-  $('btn-new-run').addEventListener('click', () => { sfx.unlock(); startPad(); sfx.click(); beginRun(null); });
-  $('btn-continue').addEventListener('click', () => {
-    sfx.unlock(); startPad();
-    const saved = loadRun();
-    if (saved) beginRun(saved); else beginRun(null);
-  });
-  $('btn-how').addEventListener('click', () => openOverlay('help'));
-  $('btn-help').addEventListener('click', () => openOverlay('help'));
-  $('btn-mute').addEventListener('click', toggleMute);
-  $('btn-pause').addEventListener('click', () => openOverlay('pause'));
-  $('btn-overlay-close').addEventListener('click', closeOverlay);
-  $('overlay').addEventListener('click', (e) => { if (e.target === $('overlay')) closeOverlay(); });
-  $('btn-end-turn').addEventListener('click', tryEndTurn);
-  $('btn-skip-reward').addEventListener('click', () => claimReward(-1));
-  $('btn-again').addEventListener('click', () => beginRun(null));
-  $('btn-to-title').addEventListener('click', goTitle);
-  $('hand').addEventListener('click', (e) => {
-    const el = e.target.closest('.card');
-    if (el) tryPlay(Number(el.dataset.index));
-  });
-  $('reward-cards').addEventListener('click', (e) => {
-    const el = e.target.closest('[data-reward]');
-    if (el) claimReward(Number(el.dataset.reward));
-  });
-
-  document.addEventListener('keydown', (e) => {
-    const key = e.key.toLowerCase();
-    if (key === 'm') { toggleMute(); return; }
-    if (key === 'h') { overlayMode === 'help' ? closeOverlay() : openOverlay('help'); return; }
-    if (key === 'escape') {
-      if (overlayMode) closeOverlay();
-      else if (screen === 'battle') openOverlay('pause');
-      return;
+    if (action.kind === 'play') {
+      const cardId = duel.enemy.hand[action.handIndex];
+      ui.flashCard = { cardId, caption: `${duel.foe.name.split(',')[0]} plays`, until: ui.time + 980 };
+      sfx.playCard();
     }
-    if (overlayMode) return;
-    if (screen === 'title' && (key === 'enter' || key === ' ')) { e.preventDefault(); beginRun(null); return; }
-    if (screen === 'end' && key === 'enter') { beginRun(null); return; }
-    if (screen === 'reward' && ['1', '2', '3'].includes(key)) { claimReward(Number(key) - 1); return; }
-    if (screen !== 'battle' || busy) return;
-    if (key === ' ') { e.preventDefault(); tryEndTurn(); return; }
-    if (/^[1-8]$/.test(key)) { tryPlay(Number(key) - 1); return; }
-    if (key === 'arrowright' || key === 'arrowleft') {
-      const n = run.battle.hand.length;
-      if (!n) return;
-      selected = selected < 0 ? 0
-        : (selected + (key === 'arrowright' ? 1 : -1) + n) % n;
-      renderBattle(run, selected);
+    applyEnemyAction(duel, action);
+    drainEvents();
+    if (duel.over) { finishDuelIfOver(); return; }
+    enemyTimer = setTimeout(step, 760);
+  };
+  enemyTimer = setTimeout(step, 720);
+}
+
+function showHint() {
+  if (ui.screen !== 'duel' || !ui.duel) return;
+  const move = suggestMove(ui.duel);
+  if (!move) return;
+  ui.hint = move;
+  ui.hintText = move.why;
+  ui.hintUntil = ui.time + 5200;
+  sfx.click();
+}
+
+function dispatch(hit) {
+  initAudio();
+  const id = hit.id;
+  if (ui.overlay === 'help' && id !== 'closeHelp' && id !== 'help') return;
+  if (ui.overlay === 'pause' && !['resume', 'help', 'restart', 'quitTitle'].includes(id)) return;
+  switch (id) {
+    case 'start': sfx.click(); startRun(); break;
+    case 'continue': {
       sfx.click();
-      return;
+      try {
+        const saved = JSON.parse(localStorage.getItem('emberwing-continue'));
+        startRun(saved && saved.deck ? saved : null);
+      } catch { startRun(); }
+      break;
     }
-    if (key === 'enter' && selected >= 0) tryPlay(selected);
-  });
+    case 'help': ui.overlay = ui.overlay === 'help' ? null : 'help'; sfx.click(); break;
+    case 'closeHelp': ui.overlay = null; sfx.click(); break;
+    case 'sound':
+      ui.muted = !ui.muted;
+      setMuted(ui.muted);
+      if (!ui.muted) sfx.click();
+      break;
+    case 'pause': if (ui.screen === 'duel') { ui.overlay = 'pause'; sfx.click(); } break;
+    case 'resume': ui.overlay = null; sfx.click(); break;
+    case 'restart': ui.overlay = null; startRun(); break;
+    case 'quitTitle': ui.overlay = null; ui.screen = 'title'; ui.hasContinue = !!localStorage.getItem('emberwing-continue'); sfx.click(); break;
+    case 'hint': showHint(); break;
+    case 'hand': playHandCard(hit.data); break;
+    case 'boardPlayer': chooseCreature(hit.data); break;
+    case 'boardEnemy': if (ui.targeting) attackTarget({ board: hit.data }); break;
+    case 'enemyHero': if (ui.targeting) attackTarget({ hero: true }); break;
+    case 'endTurn': endTurn(); break;
+    case 'reward': {
+      const cardId = ui.rewardChoices[hit.data];
+      if (cardId) {
+        ui.run.deck.push(cardId);
+        banner(`${CARDS[cardId].name} joins your deck!`, { duration: 1200, y: 300 });
+        sfx.reward();
+      }
+      startDuel();
+      break;
+    }
+    case 'skipReward': sfx.click(); startDuel(); break;
+    case 'playAgain': sfx.click(); startRun(); break;
+    default: break;
+  }
 }
 
-init();
+function hitAt(mx, my) {
+  for (let i = ui.hits.length - 1; i >= 0; i--) {
+    const hit = ui.hits[i];
+    if (mx >= hit.x && mx <= hit.x + hit.w && my >= hit.y && my <= hit.y + hit.h) return hit;
+  }
+  return null;
+}
+
+function canvasPos(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) * (W / rect.width),
+    y: (event.clientY - rect.top) * (H / rect.height),
+  };
+}
+
+canvas.addEventListener('mousemove', (event) => {
+  const pos = canvasPos(event);
+  const hit = hitAt(pos.x, pos.y);
+  const changed = JSON.stringify(hit && { id: hit.id, data: hit.data }) !== JSON.stringify(ui.hover && { id: ui.hover.id, data: ui.hover.data });
+  ui.hover = hit;
+  canvas.style.cursor = hit ? 'pointer' : 'default';
+  if (changed && hit && hit.id === 'hand') sfx.hover();
+});
+canvas.addEventListener('click', (event) => {
+  const pos = canvasPos(event);
+  const hit = hitAt(pos.x, pos.y);
+  if (hit) dispatch(hit);
+  else if (ui.targeting) { ui.targeting = false; ui.selectedCreature = -1; }
+});
+
+window.addEventListener('keydown', (event) => {
+  const key = event.key;
+  initAudio();
+  if (key === 'h' || key === 'H') { ui.overlay = ui.overlay === 'help' ? null : 'help'; return; }
+  if (key === 'm' || key === 'M') { ui.muted = !ui.muted; setMuted(ui.muted); return; }
+  if (ui.overlay === 'help') { if (key === 'Escape' || key === 'Enter') ui.overlay = null; return; }
+  if (key === 'p' || key === 'P') {
+    if (ui.screen === 'duel') ui.overlay = ui.overlay === 'pause' ? null : 'pause';
+    return;
+  }
+  if (ui.overlay === 'pause') {
+    if (key === 'Escape') ui.overlay = null;
+    if (key === 'r' || key === 'R') { ui.overlay = null; startRun(); }
+    return;
+  }
+  if (key === 'Escape' && ui.targeting) { ui.targeting = false; ui.selectedCreature = -1; return; }
+  if (ui.screen === 'title' && (key === 'Enter' || key === ' ')) { event.preventDefault(); startRun(); return; }
+  if ((ui.screen === 'victory' || ui.screen === 'defeat') && (key === 'r' || key === 'R' || key === 'Enter')) { startRun(); return; }
+  if (ui.screen === 'reward' && ['1', '2', '3'].includes(key)) {
+    dispatch({ id: 'reward', data: Number(key) - 1 });
+    return;
+  }
+  if (ui.screen !== 'duel' || !ui.duel) return;
+  if (key >= '1' && key <= '7') { playHandCard(Number(key) - 1); return; }
+  if (key === ' ' || key === 'Enter') { event.preventDefault(); endTurn(); return; }
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const count = ui.duel.player.hand.length;
+    if (count === 0) return;
+    const current = ui.hover && ui.hover.id === 'hand' ? ui.hover.data : -1;
+    const next = (current + (key === 'ArrowRight' ? 1 : -1) + count) % count;
+    ui.hover = { id: 'hand', data: next };
+    sfx.hover();
+  }
+});
+
+// --- Deterministic shot scenes --------------------------------------------
+// Real game state, sculpted to the moment worth showing: the cover is a
+// mid-duel against the final dragon with a Resonance landing.
+
+function setupShot(name) {
+  ui.time = 1400;
+  ui.best = 2480;
+  if (name === 'title') {
+    ui.screen = 'title';
+    ui.hasContinue = false;
+    return;
+  }
+  if (name === 'victory' || name === 'defeat') {
+    ui.run = createRun(shotSeed);
+    ui.run.duelIndex = name === 'victory' ? 4 : 3;
+    ui.run.wins = name === 'victory' ? 5 : 3;
+    ui.run.score = name === 'victory' ? 2640 : 1180;
+    ui.run.damageDealt = name === 'victory' ? 196 : 121;
+    ui.run.cardsPlayed = name === 'victory' ? 47 : 33;
+    ui.screen = name;
+    if (name === 'victory') {
+      const colors = ['#ffd166', '#ff8a5c', '#a8fff2', '#b78cff', '#7ed491'];
+      for (let i = 0; i < 90; i++) {
+        ui.particles.push({
+          x: 120 + (i * 137) % 1040, y: 60 + (i * 89) % 380,
+          vx: 0, vy: 0, r: 2.4 + (i % 4), color: colors[i % 5], life: 1,
+        });
+      }
+    }
+    return;
+  }
+  // Cover: final duel, turn 6, Resonance just triggered.
+  ui.run = createRun(shotSeed);
+  ui.run.duelIndex = 4;
+  ui.run.score = 1730;
+  ui.run.wins = 4;
+  ui.run.playerHp = 26;
+  const duel = createDuel(ui.run, 424242);
+  duel.turn = 6;
+  duel.player.hp = 26;
+  duel.player.shield = 6;
+  duel.player.ember = 4;
+  duel.player.maxEmber = 5;
+  duel.player.hand = ['inferno', 'sky_serpent', 'stone_guard', 'starfall', 'phoenix'];
+  duel.player.deck = ['ember_bolt', 'gust_blade', 'kindle', 'foresight', 'zephyr_ward', 'spring_mend', 'astral_owl', 'granite_golem', 'ember_bolt'];
+  duel.player.discard = ['gust_blade', 'ember_bolt', 'kindle'];
+  duel.player.board = [
+    { id: 'granite_golem', atk: 2, hp: 5, maxHp: 7, swift: false, taunt: true, ready: true },
+    { id: 'astral_owl', atk: 2, hp: 3, maxHp: 3, swift: false, taunt: false, ready: true },
+  ];
+  duel.enemy.hp = 34;
+  duel.enemy.burn = 2;
+  duel.enemy.hand = ['cyclone', 'zephyr_ward', 'astral_owl', 'bulwark'];
+  duel.enemy.board = [
+    { id: 'phoenix', atk: 4, hp: 2, maxHp: 3, swift: false, taunt: false, ready: true },
+    { id: 'sky_serpent', atk: 3, hp: 2, maxHp: 2, swift: true, taunt: false, ready: true },
+  ];
+  duel.suitsPlayed = { 'player:ember': 2, 'player:gale': 1 };
+  duel.log = [
+    'You play Ember Bolt. VORATH is Burning 2.',
+    'Ash Phoenix falls from the sky.',
+    'Turn 6. Intent: Summoning — race it down.',
+  ];
+  duel.intent = computeIntent(duel);
+  ui.duel = duel;
+  ui.screen = 'duel';
+  ui.banner = { text: 'EMBER RESONANCE +3', color: '#ffc46b', fill: 'rgba(56,20,10,0.92)', duration: 4000, x: 302, y: 432, size: 32, until: ui.time + 3600 };
+  ui.floaters.push({ text: '-9', x: 824, y: 84, color: '#ffd166', size: 46, life: 1, vy: 0 });
+  ui.floaters.push({ text: '🔥 Burn 2', x: 1062, y: 150, color: '#ff9d5c', size: 25, life: 1, vy: 0 });
+  const colors = ['#ffb35c', '#ff7a2f', '#ffc46b'];
+  for (let i = 0; i < 34; i++) {
+    const ang = (i / 34) * Math.PI * 2;
+    ui.particles.push({
+      x: 302 + Math.cos(ang) * (120 + (i % 5) * 34), y: 432 + Math.sin(ang) * (36 + (i % 4) * 16),
+      vx: 0, vy: 0, r: 2.2 + (i % 3), color: colors[i % 3], life: 0.95,
+    });
+  }
+  for (let i = 0; i < 20; i++) {
+    const ang = (i / 20) * Math.PI * 2;
+    ui.particles.push({
+      x: 950 + Math.cos(ang) * (40 + (i % 4) * 22), y: 205 + Math.sin(ang) * (30 + (i % 3) * 18),
+      vx: 0, vy: 0, r: 2.4 + (i % 3), color: colors[i % 3], life: 0.95,
+    });
+  }
+}
+
+if (shotMode) setupShot(shotMode);
+
+// --- Main loop --------------------------------------------------------------
+
+let lastFrame = performance.now();
+function frame(now) {
+  const dt = Math.min(50, now - lastFrame);
+  lastFrame = now;
+  if (!shotMode) ui.time = now;
+  // Particles and floaters.
+  for (const p of ui.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 0.00012 * dt;
+    if (!shotMode) p.life -= dt / 900;
+  }
+  ui.particles = ui.particles.filter((p) => p.life > 0);
+  for (const f of ui.floaters) {
+    f.y += f.vy * dt;
+    if (!shotMode) f.life -= dt / 1250;
+  }
+  ui.floaters = ui.floaters.filter((f) => f.life > 0);
+  ui.vignette = Math.max(0, ui.vignette - dt / 1400);
+  if (ui.hintUntil && ui.time > ui.hintUntil) { ui.hintText = null; ui.hint = null; ui.hintUntil = 0; }
+  if (flightAnim) {
+    const k = Math.min(1, (ui.time - flightAnim.start) / flightAnim.dur);
+    const ease = 1 - Math.pow(1 - k, 3);
+    ui.flight = {
+      cardId: flightAnim.cardId,
+      x: flightAnim.x0 + (640 - flightAnim.x0) * ease,
+      y: flightAnim.y0 + (330 - flightAnim.y0) * ease - Math.sin(k * Math.PI) * 60,
+      scale: 1 - k * 0.35,
+      rotate: Math.sin(k * Math.PI) * 0.14,
+    };
+    if (k >= 1) { flightAnim = null; ui.flight = null; }
+  }
+  ctx.save();
+  if (ui.shakeUntil > ui.time && !shotMode) {
+    const mag = (ui.shakeUntil - ui.time) / 260 * 7;
+    ctx.translate((Math.random() - 0.5) * mag, (Math.random() - 0.5) * mag);
+  }
+  drawGame(ctx, ui);
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// A small handle for automated play-testing; harmless in normal play.
+window.__emberwing = { ui, dispatch, playHandCard, endTurn, startRun };

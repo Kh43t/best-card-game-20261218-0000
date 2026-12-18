@@ -1,23 +1,16 @@
-// TIDEBOUND — Duel of the Sunken Court: hand-in program.
-// Copies the static game and its screenshots beside this file into the
-// output directory and writes dossier.json with the kit's vendored
-// buildDossier, under the scorer's caps. Run locally with:
-//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// EMBERWING hand-in program (Node 22, standard library only).
+// Copies this repository's game/ and screenshots/ into the output
+// directory and writes dossier.json there with the kit's vendored
+// buildDossier, under the same caps the scorer enforces.
+// Locally:  mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, type DossierCaps } from './vendor/makefun-game.ts';
 
-const rootDir = fileURLToPath(new URL('.', import.meta.url));
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-mkdirSync(outputDir, { recursive: true });
-cpSync(join(rootDir, 'game'), join(outputDir, 'game'), { recursive: true });
-mkdirSync(join(outputDir, 'screenshots'), { recursive: true });
-if (existsSync(join(rootDir, 'screenshots'))) {
-  cpSync(join(rootDir, 'screenshots'), join(outputDir, 'screenshots'), { recursive: true });
-}
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const caps: DossierCaps = {
   text_max_bytes: 163840,
@@ -27,5 +20,18 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-writeFileSync(join(outputDir, 'dossier.json'), buildDossier(outputDir, caps));
-console.log('dossier.json written to', outputDir);
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+}
+
+try {
+  const dossier = buildDossier(out, caps);
+  writeFileSync(join(out, 'dossier.json'), dossier);
+  console.log(`EMBERWING dossier written: ${dossier.byteLength} bytes`);
+} catch (err) {
+  console.error(`EMBERWING hand-in refused: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+}
